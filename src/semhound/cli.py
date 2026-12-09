@@ -3,7 +3,7 @@ import shutil
 import sys
 
 from .ai_client import get_ai_client
-from .scanner import discover_repos, download_rules, run_preflight, run_scan
+from .scanner import RepoDiscoveryError, discover_repos, download_rules, run_preflight, run_scan
 
 
 def main() -> None:
@@ -128,12 +128,28 @@ def main() -> None:
     if ai_client is None:
         print("[info] No --ai-config provided; AI analysis will be skipped.")
 
+    failed_targets: list[str] = []
     try:
         for target in targets:
             print(f"\n[info] Discovering repositories for '{target}' ...")
-            repos = discover_repos(target)
+            try:
+                repos = discover_repos(target)
+            except RepoDiscoveryError as exc:
+                # One unreachable org must not abort the others. It is recorded and
+                # the run exits non-zero at the end so the partial result is visible.
+                print(f"[error] Skipping '{target}': {exc}", file=sys.stderr)
+                failed_targets.append(target)
+                continue
             print(f"[info] Found {len(repos)} repository/repositories.")
             run_scan(repos, target, rules_sources, ai_client, args.threads, output_sarif=args.sarif)
     finally:
         if downloaded_tmpdir:
             shutil.rmtree(downloaded_tmpdir, ignore_errors=True)
+
+    if failed_targets:
+        print(
+            f"[error] {len(failed_targets)} of {len(targets)} target(s) could not be scanned: "
+            f"{', '.join(failed_targets)}",
+            file=sys.stderr,
+        )
+        sys.exit(1)

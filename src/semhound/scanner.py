@@ -20,6 +20,10 @@ from .ai_client import BaseAIClient
 _MAX_RETRIES = 3
 
 
+class RepoDiscoveryError(RuntimeError):
+    """Raised when the repositories for a GitHub org/user cannot be listed."""
+
+
 _TOOL_INSTALL = {
     "gh": {
         "name": "GitHub CLI",
@@ -201,7 +205,7 @@ def discover_repos(target: str) -> list[dict]:
                 f"[error] Failed to list repositories for '{target}': {err}",
                 file=sys.stderr,
             )
-        sys.exit(1)
+        raise RepoDiscoveryError(f"could not list repositories for '{target}'")
 
     raw = json.loads(result.stdout)
     repos = []
@@ -386,10 +390,14 @@ def _scan_repo(
             tqdm.write(f"  [warn]    {name} — semgrep exited {semgrep.returncode}")
 
         try:
-            raw_findings = json.loads(semgrep.stdout).get("results", [])
+            semgrep_json = json.loads(semgrep.stdout)
         except json.JSONDecodeError:
             tqdm.write(f"  [warn]    {name} — could not parse semgrep output")
-            raw_findings = []
+            return None
+        raw_findings = semgrep_json.get("results", [])
+        # paths.scanned lists every file the rules were applied to. Zero means the
+        # rule file selected nothing in this repo, which is not the same as clean.
+        scanned_count = len(semgrep_json.get("paths", {}).get("scanned", []))
 
         sarif_batch: list[dict] = []
 
@@ -458,7 +466,8 @@ def _scan_repo(
         with sarif_lock:
             sarif_results.extend(sarif_batch)
 
-        tqdm.write(f"  [done]    {name} — {len(raw_findings)} finding(s)")
+        tqdm.write(f"  [done]    {name} — {len(raw_findings)} finding(s), {scanned_count} file(s) scanned")
+        return scanned_count
 
     finally:
         shutil.rmtree(tempdir, ignore_errors=True)
@@ -481,6 +490,8 @@ def run_scan(
     csv_lock = threading.Lock()
     sarif_results: list[dict] = []
     sarif_lock = threading.Lock()
+    scanned_repos = 0  # repos where semgrep actually ran (clone/parse failures excluded)
+    files_in_scope = 0  # total files the rules were applied to across those repos
 
     with open(output_file, "w", newline="", encoding="utf-8") as fh:
         writer = csv.writer(fh)
@@ -504,6 +515,11 @@ def run_scan(
                 exc = future.exception()
                 if exc:
                     tqdm.write(f"  [error]   {futures[future]} — {exc}")
+                else:
+                    repo_scanned = future.result()
+                    if repo_scanned is not None:
+                        scanned_repos += 1
+                        files_in_scope += repo_scanned
         except KeyboardInterrupt:
             interrupted = True
             tqdm.write("\n[interrupted] Cancelling remaining tasks...")
@@ -512,6 +528,15 @@ def run_scan(
         finally:
             pool.shutdown(wait=not interrupted, cancel_futures=interrupted)
             progress.close()
+
+    print(f"\n[info] '{org}': {files_in_scope} file(s) scanned across {scanned_repos} repo(s).")
+    if scanned_repos and not files_in_scope:
+        print(
+            f"[warn] The rules matched no files in any of the {scanned_repos} repo(s) scanned "
+            f"for '{org}'. A zero-finding result is NOT evidence of absence: check the rule's "
+            "'languages' and 'paths' fields.",
+            file=sys.stderr,
+        )
 
     if interrupted:
         print(f"\nScan interrupted. Partial results written to: {output_file}")
